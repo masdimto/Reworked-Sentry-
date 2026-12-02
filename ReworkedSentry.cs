@@ -22,8 +22,6 @@ namespace SentrySynergyPlugin
             ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
         }
 
-        IDisposable disposedValue;
-
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -55,7 +53,7 @@ namespace SentrySynergyPlugin
                 int totalSentries = playerSentries.Count;
                 if (totalSentries == 0) continue;
 
-                // 2. Hitung koneksi dan jarak link antar sentry
+                // 2. Hitung koneksi dan jarak link antar sentry dengan skala 1.5x lipat
                 Dictionary<int, int> neighborCounts = new Dictionary<int, int>();
                 for (int a = 0; a < playerSentries.Count; a++)
                 {
@@ -136,7 +134,8 @@ namespace SentrySynergyPlugin
                 int d = Dust.NewDust(spawnPos, 0, 0, 226, 0f, 0f, 150, default, 1.0f); // 226 = DustID.Electric
                 Main.dust[d].noGravity = true;
 
-                NetMessage.SendData((int)PacketTypes.Dust, -1, -1, null, d);
+                // Menggunakan nomor paket 22 untuk sinkronisasi Dust di server Terraria
+                NetMessage.SendData(22, -1, -1, null, d);
             }
         }
 
