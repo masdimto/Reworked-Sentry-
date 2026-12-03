@@ -17,17 +17,17 @@ namespace SentrySynergyPlugin
         public override string Description => "Lightning link between nearby sentries (fire rate and homing optional).";
 
         // ===== PENGATURAN =====
-        private const float BaseRangeBlocks = 25f;     // jarak link awal (blok), dinaikkan dari 15
+        private const float BaseRangeBlocks = 40f;     // jarak link awal (blok)
         private const float RangeGrowth = 1.5f;        // jarak x1.5 per tetangga
         private const int EffectDurationTicks = 120;   // petir tampil 2 detik sejak sentry masuk area
         private const int LinkEveryTicks = 6;          // seberapa sering petir digambar ulang
         private const int VisualLifeTicks = 8;         // umur tiap titik petir
-        private const float LinkSpacing = 20f;         // jarak antar titik (kecil = garis lebih nyambung)
-        private const int MaxLinkPoints = 40;          // batas titik per link
+        private const float LinkSpacing = 45f;         // jarak antar titik (besar = petir lebih tipis)
+        private const int MaxLinkPoints = 20;          // batas titik per link
 
-        // Fitur lama, dimatikan dulu. Ubah ke true untuk menyalakan lagi.
-        private const bool EnableFireRate = false;
-        private const bool EnableHoming = false;
+        // Fire rate (salinan tembakan) dan homing. Ubah ke false untuk mematikan.
+        private const bool EnableFireRate = true;
+        private const bool EnableHoming = true;
         private const float SpeedPerNeighbor = 2f;
         private const int MaxSpeedMultiplier = 8;
         private const int HomingGroupSize = 5;
@@ -278,8 +278,8 @@ namespace SentrySynergyPlugin
                 Vector2 pos = Vector2.Lerp(posA, posB, t);
                 if (s != 0 && s != steps)
                 {
-                    pos.X += Main.rand.Next(-4, 5);
-                    pos.Y += Main.rand.Next(-4, 5);
+                    pos.X += Main.rand.Next(-2, 3);
+                    pos.Y += Main.rand.Next(-2, 3);
                 }
 
                 int idx = SpawnProjectile(pos, Vector2.Zero, visualType, 0, 0f, owner, 0f, 0f, true);
