@@ -55,6 +55,18 @@ namespace SentrySynergyPlugin
             public bool Homing;
         }
 
+        // Titik petir dihapus manual dari server DAN semua client (client tidak tahu umur 8 tick dari server)
+        private class VisualEntry
+        {
+            public int Slot;
+            public int Owner;
+            public int Ident;
+            public int DieTick;
+        }
+
+        private static readonly System.Reflection.FieldInfo IdentityField = typeof(Projectile).GetField("identity");
+        private readonly List<VisualEntry> visuals = new List<VisualEntry>();
+
         private int tick;
         private readonly Dictionary<int, int> linkStart = new Dictionary<int, int>();
         private readonly HashSet<int> currentLinks = new HashSet<int>();
@@ -147,6 +159,7 @@ namespace SentrySynergyPlugin
                 }
             }
 
+            ProcessVisuals();
             if (EnableFireRate) ProcessPending();
 
             for (int i = 0; i < Main.maxPlayers; i++)
@@ -288,6 +301,23 @@ namespace SentrySynergyPlugin
             }
         }
 
+        private void ProcessVisuals()
+        {
+            for (int k = visuals.Count - 1; k >= 0; k--)
+            {
+                VisualEntry v = visuals[k];
+                if (tick < v.DieTick) continue;
+                visuals.RemoveAt(k);
+
+                Projectile pr = Main.projectile[v.Slot];
+                if (!pr.active || pr.owner != v.Owner) continue;
+
+                // 29 = KillProjectile: hapus di semua client, lalu di server
+                NetMessage.SendData(29, -1, -1, null, v.Ident, v.Owner);
+                pr.active = false;
+            }
+        }
+
         // Spawn manual (Projectile.NewProjectile ditolak server untuk proyektil milik pemain)
         private int SpawnProjectile(Vector2 center, Vector2 velocity, int type, int damage, float knockback,
             int owner, float ai0, float ai1, bool visualOnly)
@@ -315,9 +345,18 @@ namespace SentrySynergyPlugin
                 np.friendly = false;
                 np.hostile = false;
                 np.damage = 0;
-                np.timeLeft = VisualLifeTicks;
+                np.timeLeft = VisualLifeTicks + 30; // cadangan; penghapusan utama lewat ProcessVisuals
                 seen[slot] = true;
                 lastTimeLeft[slot] = np.timeLeft;
+
+                // Beri identitas unik supaya client tidak menganggap semua titik petir sebagai satu proyektil
+                int ident = slot;
+                if (IdentityField != null)
+                {
+                    ident = 30000 + slot;
+                    IdentityField.SetValue(np, Convert.ChangeType(ident, IdentityField.FieldType));
+                }
+                visuals.Add(new VisualEntry { Slot = slot, Owner = owner, Ident = ident, DieTick = tick + VisualLifeTicks });
             }
 
             NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, slot);
