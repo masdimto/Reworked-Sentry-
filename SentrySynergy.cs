@@ -13,31 +13,32 @@ namespace SentrySynergyPlugin
     {
         public override string Name => "SentrySynergy";
         public override string Author => "Custom";
-        public override Version Version => new Version(4, 0, 0);
-        public override string Description => "Sentry fire rate scaling, lightning link, and homing at 5+ linked sentries.";
+        public override Version Version => new Version(5, 0, 0);
+        public override string Description => "Lightning link between nearby sentries (fire rate and homing optional).";
 
         // ===== PENGATURAN =====
-        private const float BaseRangeBlocks = 15f;     // jarak link awal (blok)
+        private const float BaseRangeBlocks = 25f;     // jarak link awal (blok), dinaikkan dari 15
         private const float RangeGrowth = 1.5f;        // jarak x1.5 per tetangga
-        private const float SpeedPerNeighbor = 2f;     // 1 tetangga = 2x, 2 = 4x, 3 = 8x
-        private const int MaxSpeedMultiplier = 8;      // batas atas pengali
-        private const int HomingGroupSize = 5;         // sentry terhubung untuk homing
+        private const int EffectDurationTicks = 120;   // petir tampil 2 detik sejak sentry masuk area
+        private const int LinkEveryTicks = 6;          // seberapa sering petir digambar ulang
+        private const int VisualLifeTicks = 8;         // umur tiap titik petir
+        private const float LinkSpacing = 20f;         // jarak antar titik (kecil = garis lebih nyambung)
+        private const int MaxLinkPoints = 40;          // batas titik per link
+
+        // Fitur lama, dimatikan dulu. Ubah ke true untuk menyalakan lagi.
+        private const bool EnableFireRate = false;
+        private const bool EnableHoming = false;
+        private const float SpeedPerNeighbor = 2f;
+        private const int MaxSpeedMultiplier = 8;
+        private const int HomingGroupSize = 5;
         private const float HomingRange = 600f;
         private const float HomingStrength = 0.15f;
-        private const int LinkEveryTicks = 6;          // makin besar = petir makin tipis
-        private const float LinkSpacing = 48f;
-        private const int MaxLinkPoints = 10;
-        private const float ShotDetectRadius = 120f;   // tembakan dianggap milik sentry jika lahir sedekat ini
-        private const int MaxShotInterval = 240;       // abaikan jeda tembak lebih dari ini (tick)
+        private const float ShotDetectRadius = 120f;
+        private const int MaxShotInterval = 240;
         private const int MaxPending = 300;
 
-        // ID proyektil visual untuk petir. Bisa diganti saat server jalan: /sentrydebug bolt <id>
+        // Proyektil visual petir (435 = MartianTurretBolt). Ganti saat server jalan: /sentrydebug bolt <id>
         private int visualType = ProjectileID.MartianTurretBolt;
-
-        private class SentrySource : Terraria.DataStructures.IEntitySource
-        {
-            public string Context => "SentrySynergy";
-        }
 
         private class PendingShot
         {
@@ -55,6 +56,9 @@ namespace SentrySynergyPlugin
         }
 
         private int tick;
+        private readonly Dictionary<int, int> linkStart = new Dictionary<int, int>();
+        private readonly HashSet<int> currentLinks = new HashSet<int>();
+
         private readonly bool[] homing = new bool[Main.maxProjectiles];
         private readonly bool[] seen = new bool[Main.maxProjectiles];
         private readonly int[] lastTimeLeft = new int[Main.maxProjectiles];
@@ -62,12 +66,11 @@ namespace SentrySynergyPlugin
         private readonly int[] lastInterval = new int[Main.maxProjectiles];
         private readonly List<PendingShot> pending = new List<PendingShot>();
 
-        // Data debug
         private readonly int[] dbgSentries = new int[Main.maxPlayers];
         private readonly int[] dbgLinks = new int[Main.maxPlayers];
         private readonly int[] dbgMaxNeighbors = new int[Main.maxPlayers];
         private readonly int[] dbgMaxGroup = new int[Main.maxPlayers];
-        private int shotsDetected, copiesSpawned, visualSpawned, visualFailed, skippedInterval, lastIntervalSeen, spawnNoSlot;
+        private int shotsDetected, copiesSpawned, visualSpawned, visualFailed, linkBursts, spawnNoSlot;
 
         public SentrySynergy(Main game) : base(game) { }
 
@@ -93,10 +96,27 @@ namespace SentrySynergyPlugin
             if (e.Parameters.Count >= 2 && e.Parameters[0] == "bolt")
             {
                 int id;
-                if (int.TryParse(e.Parameters[1], out id))
+                bool ok = int.TryParse(e.Parameters[1], out id);
+                if (!ok)
+                {
+                    // Bisa juga pakai nama, mis. /sentrydebug bolt VortexLightning
+                    System.Reflection.FieldInfo f = typeof(ProjectileID).GetField(e.Parameters[1],
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                    if (f != null && f.IsLiteral)
+                    {
+                        id = Convert.ToInt32(f.GetRawConstantValue());
+                        ok = true;
+                    }
+                }
+
+                if (ok)
                 {
                     visualType = id;
                     e.Player.SendSuccessMessage("Proyektil petir diganti ke ID " + id);
+                }
+                else
+                {
+                    e.Player.SendErrorMessage("ID atau nama proyektil tidak dikenal: " + e.Parameters[1]);
                 }
                 return;
             }
@@ -106,18 +126,15 @@ namespace SentrySynergyPlugin
                 + ", link: " + dbgLinks[i]
                 + ", tetangga terbanyak: " + dbgMaxNeighbors[i]
                 + ", grup terbesar: " + dbgMaxGroup[i]);
-            e.Player.SendInfoMessage("Tembakan sentry terdeteksi: " + shotsDetected
-                + ", tembakan tambahan dibuat: " + copiesSpawned
-                + ", antrean: " + pending.Count);
-            e.Player.SendInfoMessage("Jeda tembak terakhir: " + lastIntervalSeen
-                + " tick, dilewati: " + skippedInterval + ", slot penuh: " + spawnNoSlot);
             e.Player.SendInfoMessage("Petir (ID " + visualType + ") berhasil: " + visualSpawned
-                + ", gagal: " + visualFailed + ". Ganti ID: /sentrydebug bolt <id>");
+                + ", gagal: " + visualFailed + ", kali link baru: " + linkBursts
+                + ", slot penuh: " + spawnNoSlot + ". Ganti ID: /sentrydebug bolt <id>");
         }
 
         private void OnGameUpdate(EventArgs args)
         {
             tick++;
+            currentLinks.Clear();
 
             for (int p = 0; p < Main.maxProjectiles; p++)
             {
@@ -130,7 +147,7 @@ namespace SentrySynergyPlugin
                 }
             }
 
-            ProcessPending();
+            if (EnableFireRate) ProcessPending();
 
             for (int i = 0; i < Main.maxPlayers; i++)
             {
@@ -158,6 +175,7 @@ namespace SentrySynergyPlugin
                 {
                     float baseRange = BaseRangeBlocks * 16f;
 
+                    // Radius tiap sentry: x1.5 untuk setiap tetangga yang terjangkau
                     float[] radius = new float[n];
                     for (int a = 0; a < n; a++)
                     {
@@ -187,19 +205,31 @@ namespace SentrySynergyPlugin
                         for (int b = a + 1; b < n; b++)
                         {
                             float dist = Vector2.Distance(sentries[a].Center, sentries[b].Center);
-                            if (dist <= Math.Max(radius[a], radius[b]))
+                            if (dist > Math.Max(radius[a], radius[b])) continue;
+
+                            links++;
+                            neighbors[a]++;
+                            neighbors[b]++;
+
+                            int ra = Find(parent, a);
+                            int rb = Find(parent, b);
+                            if (ra != rb) parent[ra] = rb;
+
+                            // Petir hanya muncul saat link baru terbentuk, lalu hilang setelah 2 detik
+                            int sa = sentries[a].whoAmI;
+                            int sb = sentries[b].whoAmI;
+                            int key = Math.Min(sa, sb) * 1000 + Math.Max(sa, sb);
+                            currentLinks.Add(key);
+
+                            if (!linkStart.ContainsKey(key))
                             {
-                                links++;
-                                neighbors[a]++;
-                                neighbors[b]++;
-
-                                int ra = Find(parent, a);
-                                int rb = Find(parent, b);
-                                if (ra != rb) parent[ra] = rb;
-
-                                if (tick % LinkEveryTicks == 0)
-                                    DrawElectricLink(sentries[a].Center, sentries[b].Center, i);
+                                linkStart[key] = tick;
+                                linkBursts++;
                             }
+
+                            int age = tick - linkStart[key];
+                            if (age < EffectDurationTicks && tick % LinkEveryTicks == 0)
+                                DrawElectricLink(sentries[a].Center, sentries[b].Center, i);
                         }
                     }
 
@@ -216,12 +246,95 @@ namespace SentrySynergyPlugin
                     }
                 }
 
-                ProcessProjectiles(i, sentries, groupSize, neighbors);
+                if (EnableFireRate || EnableHoming)
+                    ProcessProjectiles(i, sentries, groupSize, neighbors);
+            }
+
+            // Link yang sudah putus dilupakan, supaya kalau masuk area lagi petirnya muncul lagi
+            List<int> stale = null;
+            foreach (int key in linkStart.Keys)
+            {
+                if (!currentLinks.Contains(key))
+                {
+                    if (stale == null) stale = new List<int>();
+                    stale.Add(key);
+                }
+            }
+            if (stale != null)
+            {
+                foreach (int key in stale) linkStart.Remove(key);
             }
         }
 
-        // Tembakan sentry berasal dari client pemilik, jadi server tidak bisa mempercepatnya langsung.
-        // Solusinya: setiap tembakan terdeteksi, server menembakkan salinan di sela-sela jeda tembak berikutnya.
+        // ---------- Petir ----------
+        private void DrawElectricLink(Vector2 posA, Vector2 posB, int owner)
+        {
+            float distance = Vector2.Distance(posA, posB);
+            int steps = Math.Min(MaxLinkPoints, Math.Max(2, (int)(distance / LinkSpacing)));
+
+            for (int s = 0; s <= steps; s++)
+            {
+                float t = s / (float)steps;
+                Vector2 pos = Vector2.Lerp(posA, posB, t);
+                if (s != 0 && s != steps)
+                {
+                    pos.X += Main.rand.Next(-4, 5);
+                    pos.Y += Main.rand.Next(-4, 5);
+                }
+
+                int idx = SpawnProjectile(pos, Vector2.Zero, visualType, 0, 0f, owner, 0f, 0f, true);
+                if (idx >= 0) visualSpawned++;
+                else visualFailed++;
+            }
+        }
+
+        // Spawn manual (Projectile.NewProjectile ditolak server untuk proyektil milik pemain)
+        private int SpawnProjectile(Vector2 center, Vector2 velocity, int type, int damage, float knockback,
+            int owner, float ai0, float ai1, bool visualOnly)
+        {
+            int slot = -1;
+            for (int j = 0; j < Main.maxProjectiles; j++)
+            {
+                if (!Main.projectile[j].active) { slot = j; break; }
+            }
+            if (slot < 0) { spawnNoSlot++; return -1; }
+
+            Projectile np = Main.projectile[slot];
+            np.SetDefaults(type);
+            np.position = new Vector2(center.X - np.width * 0.5f, center.Y - np.height * 0.5f);
+            np.velocity = velocity;
+            np.damage = damage;
+            np.knockBack = knockback;
+            np.owner = owner;
+            np.ai[0] = ai0;
+            np.ai[1] = ai1;
+            np.active = true;
+
+            if (visualOnly)
+            {
+                np.friendly = false;
+                np.hostile = false;
+                np.damage = 0;
+                np.timeLeft = VisualLifeTicks;
+                seen[slot] = true;
+                lastTimeLeft[slot] = np.timeLeft;
+            }
+
+            NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, slot);
+            return slot;
+        }
+
+        private static int Find(int[] parent, int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        // ---------- Fitur lama (fire rate + homing), aktif hanya jika flag di atas true ----------
         private void ProcessProjectiles(int owner, List<Projectile> sentries, int[] groupSize, int[] neighbors)
         {
             for (int p = 0; p < Main.maxProjectiles; p++)
@@ -251,8 +364,9 @@ namespace SentrySynergyPlugin
                         if (near >= 0)
                         {
                             shotsDetected++;
-                            homing[p] = groupSize[near] >= HomingGroupSize;
-                            RegisterShot(sentries[near], proj, neighbors[near], homing[p]);
+                            homing[p] = EnableHoming && groupSize[near] >= HomingGroupSize;
+                            if (EnableFireRate)
+                                RegisterShot(sentries[near], proj, neighbors[near], homing[p]);
                         }
                     }
                 }
@@ -273,7 +387,6 @@ namespace SentrySynergyPlugin
             }
         }
 
-        // Tembakan senjata pemain sendiri (lahir dekat pemain saat pemain sedang menyerang) tidak ikut dihitung
         private static bool IsPlayersOwnShot(Projectile proj)
         {
             Player pl = Main.player[proj.owner];
@@ -297,8 +410,7 @@ namespace SentrySynergyPlugin
             }
 
             if (neighborCount <= 0) return;
-            lastIntervalSeen = interval;
-            if (interval < 3 || interval > MaxShotInterval) { skippedInterval++; return; }
+            if (interval < 3 || interval > MaxShotInterval) return;
 
             int mult = (int)Math.Min(MaxSpeedMultiplier, Math.Pow(SpeedPerNeighbor, neighborCount));
             for (int k = 1; k < mult; k++)
@@ -335,82 +447,15 @@ namespace SentrySynergyPlugin
                 if (!s.active || !s.sentry || s.owner != ps.Owner) continue;
 
                 Vector2 pos = s.Center + ps.Offset;
-                int idx = SpawnProjectile(pos, ps.Velocity,
-                    ps.Type, ps.Damage, ps.Knockback, ps.Owner, ps.Ai0, ps.Ai1);
+                int idx = SpawnProjectile(pos, ps.Velocity, ps.Type, ps.Damage, ps.Knockback,
+                    ps.Owner, ps.Ai0, ps.Ai1, false);
 
                 if (idx >= 0)
                 {
-                    seen[idx] = true; // tandai supaya salinan tidak dihitung sebagai tembakan baru
+                    seen[idx] = true;
                     lastTimeLeft[idx] = Main.projectile[idx].timeLeft;
                     homing[idx] = ps.Homing;
                     copiesSpawned++;
-                }
-            }
-        }
-
-        // Spawn manual (tanpa Projectile.NewProjectile) supaya tidak tergantung versi/overload
-        private int SpawnProjectile(Vector2 center, Vector2 velocity, int type, int damage, float knockback, int owner, float ai0, float ai1)
-        {
-            int slot = -1;
-            for (int j = 0; j < Main.maxProjectiles; j++)
-            {
-                if (!Main.projectile[j].active) { slot = j; break; }
-            }
-            if (slot < 0) { spawnNoSlot++; return -1; }
-
-            Projectile np = Main.projectile[slot];
-            np.SetDefaults(type);
-            np.position = new Vector2(center.X - np.width * 0.5f, center.Y - np.height * 0.5f);
-            np.velocity = velocity;
-            np.damage = damage;
-            np.knockBack = knockback;
-            np.owner = owner;
-            np.ai[0] = ai0;
-            np.ai[1] = ai1;
-            np.active = true;
-            NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, slot);
-            return slot;
-        }
-
-        private static int Find(int[] parent, int x)
-        {
-            while (parent[x] != x)
-            {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            return x;
-        }
-
-        private void DrawElectricLink(Vector2 posA, Vector2 posB, int owner)
-        {
-            float distance = Vector2.Distance(posA, posB);
-            int steps = Math.Min(MaxLinkPoints, Math.Max(2, (int)(distance / LinkSpacing)));
-
-            for (int s = 0; s <= steps; s++)
-            {
-                float t = s / (float)steps;
-                Vector2 pos = Vector2.Lerp(posA, posB, t);
-                pos.X += Main.rand.Next(-3, 4);
-                pos.Y += Main.rand.Next(-3, 4);
-
-                int idx = SpawnProjectile(pos, Vector2.Zero, visualType, 0, 0f, owner, 0f, 0f);
-
-                if (idx >= 0)
-                {
-                    Projectile v = Main.projectile[idx];
-                    v.friendly = false;
-                    v.hostile = false;
-                    v.damage = 0;
-                    v.timeLeft = 8;
-                    seen[idx] = true;
-                    lastTimeLeft[idx] = v.timeLeft;
-                    NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, idx);
-                    visualSpawned++;
-                }
-                else
-                {
-                    visualFailed++;
                 }
             }
         }
