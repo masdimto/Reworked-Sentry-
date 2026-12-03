@@ -36,6 +36,10 @@ namespace SentrySynergyPlugin
         private const float ShotDetectRadius = 120f;
         private const int MaxShotInterval = 240;
         private const int MaxPending = 300;
+        private const float FireRateBonusScale = 0.5f;   // bonus fire rate dikali ini (0.5 = bonusnya setengah)
+        private const float EnemyPriorityRange = 900f;   // ada musuh sedekat ini = sentry tidak diarahkan ke dummy
+        private const float DummyRange = 800f;           // jangkauan sentry ke target dummy
+        private const int DefaultShotInterval = 60;      // jeda tembak awal (tick) sebelum terukur
 
         // Proyektil visual petir (435 = MartianTurretBolt). Ganti saat server jalan: /sentrydebug bolt <id>
         private int visualType = ProjectileID.MartianTurretBolt;
@@ -77,6 +81,22 @@ namespace SentrySynergyPlugin
         private readonly int[] lastShot = new int[Main.maxProjectiles];
         private readonly int[] lastInterval = new int[Main.maxProjectiles];
         private readonly List<PendingShot> pending = new List<PendingShot>();
+
+        // Contoh tembakan tiap jenis sentry (dipelajari dari tembakan asli), dipakai untuk menembak target dummy
+        private class ShotTemplate
+        {
+            public int Type;
+            public int Damage;
+            public float Knockback;
+            public float Speed;
+            public float Ai0;
+            public float Ai1;
+            public Vector2 Offset;
+            public int Interval = DefaultShotInterval;
+        }
+        private readonly Dictionary<int, ShotTemplate> templates = new Dictionary<int, ShotTemplate>();
+        private readonly int[] nextDummyShot = new int[Main.maxProjectiles];
+        private readonly float[] shotAcc = new float[Main.maxProjectiles];
 
         private readonly int[] dbgSentries = new int[Main.maxPlayers];
         private readonly int[] dbgLinks = new int[Main.maxPlayers];
@@ -156,6 +176,8 @@ namespace SentrySynergyPlugin
                     homing[p] = false;
                     lastShot[p] = 0;
                     lastInterval[p] = 0;
+                    shotAcc[p] = 0f;
+                    nextDummyShot[p] = 0;
                 }
             }
 
@@ -261,6 +283,9 @@ namespace SentrySynergyPlugin
 
                 if (EnableFireRate || EnableHoming)
                     ProcessProjectiles(i, sentries, groupSize, neighbors);
+
+                if (EnableFireRate && n > 0)
+                    ProcessDummyTargets(sentries, neighbors);
             }
 
             // Link yang sudah putus dilupakan, supaya kalau masuk area lagi petirnya muncul lagi
@@ -448,15 +473,35 @@ namespace SentrySynergyPlugin
                 lastInterval[slot] = interval;
             }
 
+            // Pelajari contoh tembakan jenis sentry ini (dipakai untuk target dummy)
+            ShotTemplate tpl;
+            if (!templates.TryGetValue(sentry.type, out tpl))
+            {
+                tpl = new ShotTemplate();
+                templates[sentry.type] = tpl;
+            }
+            tpl.Type = shot.type;
+            tpl.Damage = shot.damage;
+            tpl.Knockback = shot.knockBack;
+            tpl.Speed = shot.velocity.Length();
+            tpl.Ai0 = shot.ai[0];
+            tpl.Ai1 = shot.ai[1];
+            tpl.Offset = shot.Center - sentry.Center;
+            if (interval >= 3 && interval <= MaxShotInterval) tpl.Interval = interval;
+
             if (neighborCount <= 0) return;
             if (interval < 3 || interval > MaxShotInterval) return;
 
-            int mult = (int)Math.Min(MaxSpeedMultiplier, Math.Pow(SpeedPerNeighbor, neighborCount));
-            for (int k = 1; k < mult; k++)
+            // Bonus fire rate (sudah dikali FireRateBonusScale). Pecahan dikumpulkan supaya tetap akurat.
+            shotAcc[slot] += ExtraRate(neighborCount);
+            int copies = (int)shotAcc[slot];
+            shotAcc[slot] -= copies;
+
+            for (int k = 1; k <= copies; k++)
             {
                 if (pending.Count >= MaxPending) return;
 
-                int delay = Math.Max(1, (int)Math.Round(interval * k / (float)mult));
+                int delay = Math.Max(1, (int)Math.Round(interval * k / (float)(copies + 1)));
                 pending.Add(new PendingShot
                 {
                     DueTick = tick + delay,
@@ -496,6 +541,68 @@ namespace SentrySynergyPlugin
                     homing[idx] = ps.Homing;
                     copiesSpawned++;
                 }
+            }
+        }
+
+        // Tambahan tembakan per tembakan asli: 1 tetangga = 0.5, 2 = 1.5, 3 = 3.5 (batas pengali masih berlaku)
+        private static float ExtraRate(int neighborCount)
+        {
+            float mult = Math.Min(MaxSpeedMultiplier, (float)Math.Pow(SpeedPerNeighbor, neighborCount));
+            return (mult - 1f) * FireRateBonusScale;
+        }
+
+        // Sentry menembak target dummy kalau tidak ada musuh di sekitar. Musuh selalu diutamakan.
+        private void ProcessDummyTargets(List<Projectile> sentries, int[] neighbors)
+        {
+            for (int a = 0; a < sentries.Count; a++)
+            {
+                Projectile s = sentries[a];
+                int slot = s.whoAmI;
+
+                ShotTemplate tpl;
+                if (!templates.TryGetValue(s.type, out tpl) || tpl.Speed < 0.5f) continue;
+                if (tick < nextDummyShot[slot]) continue;
+
+                // Sentry baru menembak sendiri (misalnya ke musuh) -> jangan ganggu
+                if (lastShot[slot] != 0 && tick - lastShot[slot] < tpl.Interval * 1.5f) continue;
+
+                NPC dummy = null;
+                bool enemyNear = false;
+                float bestDummy = DummyRange * DummyRange;
+                float enemySqr = EnemyPriorityRange * EnemyPriorityRange;
+
+                for (int i = 0; i < Main.maxNPCs; i++)
+                {
+                    NPC npc = Main.npc[i];
+                    if (!npc.active) continue;
+
+                    float sqr = Vector2.DistanceSquared(s.Center, npc.Center);
+                    if (npc.type == NPCID.TargetDummy)
+                    {
+                        if (sqr < bestDummy) { bestDummy = sqr; dummy = npc; }
+                    }
+                    else if (!npc.friendly && npc.lifeMax > 5 && !npc.dontTakeDamage && sqr < enemySqr)
+                    {
+                        enemyNear = true;
+                        break;
+                    }
+                }
+
+                if (enemyNear || dummy == null) continue;
+
+                Vector2 from = s.Center + tpl.Offset;
+                Vector2 dir = Vector2.Normalize(dummy.Center - from);
+                int idx = SpawnProjectile(from, dir * tpl.Speed, tpl.Type, tpl.Damage, tpl.Knockback,
+                    s.owner, tpl.Ai0, tpl.Ai1, false);
+
+                if (idx >= 0)
+                {
+                    seen[idx] = true; // tandai supaya tidak dihitung sebagai tembakan sentry asli
+                    lastTimeLeft[idx] = Main.projectile[idx].timeLeft;
+                    copiesSpawned++;
+                }
+
+                nextDummyShot[slot] = tick + Math.Max(6, (int)(tpl.Interval / (1f + ExtraRate(neighbors[a]))));
             }
         }
 
