@@ -32,7 +32,7 @@ namespace SentrySynergyPlugin
         private const int MaxPending = 300;
 
         // ID proyektil visual untuk petir. Bisa diganti saat server jalan: /sentrydebug bolt <id>
-        private int visualType = ProjectileID.DD2LightningBugZap;
+        private int visualType = ProjectileID.MartianTurretBolt;
 
         private class SentrySource : Terraria.DataStructures.IEntitySource
         {
@@ -67,7 +67,7 @@ namespace SentrySynergyPlugin
         private readonly int[] dbgLinks = new int[Main.maxPlayers];
         private readonly int[] dbgMaxNeighbors = new int[Main.maxPlayers];
         private readonly int[] dbgMaxGroup = new int[Main.maxPlayers];
-        private int shotsDetected, copiesSpawned, visualSpawned, visualFailed;
+        private int shotsDetected, copiesSpawned, visualSpawned, visualFailed, skippedInterval, lastIntervalSeen, spawnNoSlot;
 
         public SentrySynergy(Main game) : base(game) { }
 
@@ -109,6 +109,8 @@ namespace SentrySynergyPlugin
             e.Player.SendInfoMessage("Tembakan sentry terdeteksi: " + shotsDetected
                 + ", tembakan tambahan dibuat: " + copiesSpawned
                 + ", antrean: " + pending.Count);
+            e.Player.SendInfoMessage("Jeda tembak terakhir: " + lastIntervalSeen
+                + " tick, dilewati: " + skippedInterval + ", slot penuh: " + spawnNoSlot);
             e.Player.SendInfoMessage("Petir (ID " + visualType + ") berhasil: " + visualSpawned
                 + ", gagal: " + visualFailed + ". Ganti ID: /sentrydebug bolt <id>");
         }
@@ -295,7 +297,8 @@ namespace SentrySynergyPlugin
             }
 
             if (neighborCount <= 0) return;
-            if (interval < 3 || interval > MaxShotInterval) return;
+            lastIntervalSeen = interval;
+            if (interval < 3 || interval > MaxShotInterval) { skippedInterval++; return; }
 
             int mult = (int)Math.Min(MaxSpeedMultiplier, Math.Pow(SpeedPerNeighbor, neighborCount));
             for (int k = 1; k < mult; k++)
@@ -332,11 +335,10 @@ namespace SentrySynergyPlugin
                 if (!s.active || !s.sentry || s.owner != ps.Owner) continue;
 
                 Vector2 pos = s.Center + ps.Offset;
-                int idx = Projectile.NewProjectile(new SentrySource(),
-                    pos.X, pos.Y, ps.Velocity.X, ps.Velocity.Y,
+                int idx = SpawnProjectile(pos, ps.Velocity,
                     ps.Type, ps.Damage, ps.Knockback, ps.Owner, ps.Ai0, ps.Ai1);
 
-                if (idx >= 0 && idx < Main.maxProjectiles)
+                if (idx >= 0)
                 {
                     seen[idx] = true; // tandai supaya salinan tidak dihitung sebagai tembakan baru
                     lastTimeLeft[idx] = Main.projectile[idx].timeLeft;
@@ -344,6 +346,30 @@ namespace SentrySynergyPlugin
                     copiesSpawned++;
                 }
             }
+        }
+
+        // Spawn manual (tanpa Projectile.NewProjectile) supaya tidak tergantung versi/overload
+        private int SpawnProjectile(Vector2 center, Vector2 velocity, int type, int damage, float knockback, int owner, float ai0, float ai1)
+        {
+            int slot = -1;
+            for (int j = 0; j < Main.maxProjectiles; j++)
+            {
+                if (!Main.projectile[j].active) { slot = j; break; }
+            }
+            if (slot < 0) { spawnNoSlot++; return -1; }
+
+            Projectile np = Main.projectile[slot];
+            np.SetDefaults(type);
+            np.position = new Vector2(center.X - np.width * 0.5f, center.Y - np.height * 0.5f);
+            np.velocity = velocity;
+            np.damage = damage;
+            np.knockBack = knockback;
+            np.owner = owner;
+            np.ai[0] = ai0;
+            np.ai[1] = ai1;
+            np.active = true;
+            NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, slot);
+            return slot;
         }
 
         private static int Find(int[] parent, int x)
@@ -368,10 +394,9 @@ namespace SentrySynergyPlugin
                 pos.X += Main.rand.Next(-3, 4);
                 pos.Y += Main.rand.Next(-3, 4);
 
-                int idx = Projectile.NewProjectile(new SentrySource(),
-                    pos.X, pos.Y, 0f, 0f, visualType, 0, 0f, owner);
+                int idx = SpawnProjectile(pos, Vector2.Zero, visualType, 0, 0f, owner, 0f, 0f);
 
-                if (idx >= 0 && idx < Main.maxProjectiles)
+                if (idx >= 0)
                 {
                     Projectile v = Main.projectile[idx];
                     v.friendly = false;
