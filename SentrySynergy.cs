@@ -26,6 +26,7 @@ namespace SentrySynergyPlugin
         private const int MaxLinkPoints = 20;          // batas titik per link
 
         // Fire rate (salinan tembakan) dan homing. Ubah ke false untuk mematikan.
+        private const bool EnableLightning = false;   // efek petir antar sentry (dimatikan)
         private const bool EnableFireRate = true;
         private const bool EnableHoming = true;
         private const float SpeedPerNeighbor = 2f;
@@ -35,7 +36,9 @@ namespace SentrySynergyPlugin
         private const float HomingStrength = 0.15f;
         private const float ShotDetectRadius = 120f;
         private const int MaxShotInterval = 240;
-        private const int MaxPending = 300;
+        private const int MaxPending = 120;
+        private const int CopyLifeTicks = 120;           // salinan tembakan hilang setelah 2 detik (juga yang piercing)
+        private const int MaxLiveCopies = 60;            // batas salinan yang hidup bersamaan, biar tidak lag
         private const float FireRateBonusScale = 0.5f;   // bonus fire rate dikali ini (0.5 = bonusnya setengah)
         private const float EnemyPriorityRange = 900f;   // ada musuh sedekat ini = sentry tidak diarahkan ke dummy
         private const float DummyRange = 800f;           // jangkauan sentry ke target dummy
@@ -66,7 +69,10 @@ namespace SentrySynergyPlugin
             public int Owner;
             public int Ident;
             public int DieTick;
+            public int Type;
+            public bool IsCopy;
         }
+        private int liveCopies;
 
         private static readonly System.Reflection.FieldInfo IdentityField = typeof(Projectile).GetField("identity");
         private readonly List<VisualEntry> visuals = new List<VisualEntry>();
@@ -263,7 +269,7 @@ namespace SentrySynergyPlugin
                             }
 
                             int age = tick - linkStart[key];
-                            if (age < EffectDurationTicks && tick % LinkEveryTicks == 0)
+                            if (EnableLightning && age < EffectDurationTicks && tick % LinkEveryTicks == 0)
                                 DrawElectricLink(sentries[a].Center, sentries[b].Center, i);
                         }
                     }
@@ -326,6 +332,27 @@ namespace SentrySynergyPlugin
             }
         }
 
+        // Beri identitas unik (supaya client tidak menyamakan proyektil) dan jadwalkan penghapusan
+        private void RegisterTimed(Projectile np, int slot, int owner, int lifeTicks, bool isCopy)
+        {
+            int ident = slot;
+            if (IdentityField != null)
+            {
+                ident = 30000 + slot;
+                IdentityField.SetValue(np, Convert.ChangeType(ident, IdentityField.FieldType));
+            }
+            visuals.Add(new VisualEntry
+            {
+                Slot = slot,
+                Owner = owner,
+                Ident = ident,
+                DieTick = tick + lifeTicks,
+                Type = np.type,
+                IsCopy = isCopy
+            });
+            if (isCopy) liveCopies++;
+        }
+
         private void ProcessVisuals()
         {
             for (int k = visuals.Count - 1; k >= 0; k--)
@@ -333,9 +360,11 @@ namespace SentrySynergyPlugin
                 VisualEntry v = visuals[k];
                 if (tick < v.DieTick) continue;
                 visuals.RemoveAt(k);
+                if (v.IsCopy) liveCopies--;
 
+                // Pastikan slot masih berisi proyektil yang sama (bukan yang lain di slot yang dipakai ulang)
                 Projectile pr = Main.projectile[v.Slot];
-                if (!pr.active || pr.owner != v.Owner) continue;
+                if (!pr.active || pr.owner != v.Owner || pr.type != v.Type) continue;
 
                 // 29 = KillProjectile: hapus di semua client, lalu di server
                 NetMessage.SendData(29, -1, -1, null, v.Ident, v.Owner);
@@ -353,6 +382,7 @@ namespace SentrySynergyPlugin
                 if (!Main.projectile[j].active) { slot = j; break; }
             }
             if (slot < 0) { spawnNoSlot++; return -1; }
+            if (!visualOnly && liveCopies >= MaxLiveCopies) return -1;
 
             Projectile np = Main.projectile[slot];
             np.SetDefaults(type);
@@ -374,14 +404,13 @@ namespace SentrySynergyPlugin
                 seen[slot] = true;
                 lastTimeLeft[slot] = np.timeLeft;
 
-                // Beri identitas unik supaya client tidak menganggap semua titik petir sebagai satu proyektil
-                int ident = slot;
-                if (IdentityField != null)
-                {
-                    ident = 30000 + slot;
-                    IdentityField.SetValue(np, Convert.ChangeType(ident, IdentityField.FieldType));
-                }
-                visuals.Add(new VisualEntry { Slot = slot, Owner = owner, Ident = ident, DieTick = tick + VisualLifeTicks });
+                RegisterTimed(np, slot, owner, VisualLifeTicks, false);
+            }
+            else
+            {
+                // Salinan tembakan: server yang menghapusnya setelah CopyLifeTicks (client tidak tahu umurnya)
+                np.timeLeft = Math.Min(np.timeLeft, CopyLifeTicks + 30);
+                RegisterTimed(np, slot, owner, CopyLifeTicks, true);
             }
 
             NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, slot);
